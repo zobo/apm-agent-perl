@@ -354,6 +354,7 @@ Creates a new Apm agent instance. It configures the agent from $ENV or the optio
      service_env     => # Service environment reported, $ENV{ELASTIC_APM_ENVIRONMENT}, $ENV{ENVIRONMENT}
      hostname        => # Hostname reported, $ENV{ELASTIC_APM_HOSTNAME}, POSIX::uname()->nodename
      url             => # APM ingest URL, $ENV{ELASTIC_APM_SERVER_URL}
+     transaction_sample_rate => # Sampling probability from 0 to 1, $ENV{ELASTIC_APM_TRANSACTION_SAMPLE_RATE}, default 1
  });
 
 =item Apm<make_meta>
@@ -373,12 +374,12 @@ See https://github.com/elastic/apm-server/blob/72d58a75c8d155bfcfbd3db3ccf2d1ead
 
  $apm->start_tx("transaction name", "request");
 
-=item Apm<parse_trace_header>($d)
+=item Apm<parse_trace_header>($d, $tracestate)
 
-Parses the distributed tracing header.
-THIS SHOULD BE CALLED AFTER start_tx
+Parses the distributed tracing header and optional tracestate, inheriting the
+upstream sampling decision and rate. Call after start_tx and before start_span.
 
- $apm->parse_trace_header("00-00112233445566778899aabbccddeeff-0011223344556677-00");
+ $apm->parse_trace_header("00-00112233445566778899aabbccddeeff-0011223344556677-01", "es=s:0.5");
 
 =item Apm<end_tx>
 

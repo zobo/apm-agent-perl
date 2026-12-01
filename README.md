@@ -26,6 +26,22 @@ a->send;
 
 The agent is configured via constructor object or $ENV. See source for options.
 
+Set `transaction_sample_rate` in the constructor or
+`ELASTIC_APM_TRANSACTION_SAMPLE_RATE` in the environment to a number from 0
+to 1 (default 1). The constructor takes precedence. The rate is rounded to
+four decimal places, with positive values below 0.0001 rounded up to 0.0001.
+Invalid values are ignored in favor of the next configuration source.
+
+The agent makes a sampling decision at the start of a root transaction.
+Unsampled transactions are sent without context or spans for compatibility
+with older APM servers; errors are still recorded. An incoming traceparent
+overrides the local decision. Pass the incoming tracestate as the second
+argument to `parse_trace_header` to preserve the upstream sampling rate.
+Call it before starting spans. This agent does not inject outgoing trace headers
+or retrieve central configuration.
+
+See Elastic's [sampling specification](https://github.com/elastic/apm/blob/main/specs/agents/tracing-sampling.md).
+
 ## Example for Perl Dancer
 
 ```perl
@@ -33,8 +49,10 @@ hook 'before' => sub {
   my $apm = Apm->new({});
   $apm->make_meta;
   $apm->start_tx(request->method." ".request->path_info, 'request');
-  $apm->parse_trace_header(request->header('ELASTIC-APM-TRACEPARENT') || '');
-  $apm->parse_trace_header(request->header('TRACEPARENT') || '');
+  $apm->parse_trace_header(
+    request->header('TRACEPARENT') || request->header('ELASTIC-APM-TRACEPARENT') || '',
+    request->header('TRACESTATE') || '',
+  );
   $apm->{tx}->{context}->{request} = {
     method  => request->method,
     url     => { full => substr("http://" . request->{host} . request->{env}->{REQUEST_URI}, 0, 1024), },
