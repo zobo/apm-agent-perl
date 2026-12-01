@@ -16,6 +16,17 @@ use LWP::UserAgent;
 sub new {
     my ( $class, $args ) = @_;
     $args = $args || {};
+    my $sample_rate;
+    for my $value ( $args->{transaction_sample_rate}, $ENV{ELASTIC_APM_TRANSACTION_SAMPLE_RATE} ) {
+        next unless defined $value;
+        if ( !ref($value) && $value =~ /^\s*(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?\s*$/ && $value >= 0 && $value <= 1 ) {
+            $sample_rate = int( $value * 10000 + 0.5 ) / 10000;
+            $sample_rate = 0.0001 if $value > 0 && !$sample_rate;
+            last;
+        }
+        warn "Invalid transaction sample rate; ignoring value\n";
+    }
+    $sample_rate = 1 unless defined $sample_rate;
     my $self = bless {
         service_name => $args->{name}
           || $ENV{ELASTIC_APM_SERVICE_NAME}
@@ -32,6 +43,7 @@ sub new {
         meta     => '',
         events   => '',
         spans    => [],
+        transaction_sample_rate => $sample_rate,
     }, $class;
 
 }
@@ -80,11 +92,29 @@ sub make_id {
 }
 
 sub parse_trace_header {
-    my ( $self, $d ) = @_;
+    my ( $self, $d, $tracestate ) = @_;
 
     # $d = "00-00112233445566778899aabbccddeeff-0011223344556677-00";
-    if ( $d =~ /^00-([a-f\d]{32})-([a-f\d]{16})-[a-f\d]{2}$/ ) {
-        ( $self->{tx}->{trace_id}, $self->{tx}->{parent_id} ) = ( $1, $2 );
+    if ( defined $d && $d =~ /^00-([a-f0-9]{32})-([a-f0-9]{16})-([a-f0-9]{2})$/ &&
+         $1 ne '0' x 32 && $2 ne '0' x 16 ) {
+        my ( $trace_id, $parent_id, $flags ) = ( $1, $2, $3 );
+        ( $self->{tx}->{trace_id}, $self->{tx}->{parent_id} ) = ( $trace_id, $parent_id );
+        $self->{tx}->{sampled} = hex($flags) & 1 ? JSON::true : JSON::false;
+        delete $self->{tx}->{sample_rate};
+        if ( defined $tracestate ) {
+            for my $entry ( split /,/, $tracestate ) {
+                next unless $entry =~ /^\s*es=([^\s,=]+)\s*$/;
+                my $value = $1;
+                last if length($value) > 256;
+                for my $attribute ( split /;/, $value ) {
+                    if ( $attribute =~ /^s:(0(?:\.\d{1,4})?|1(?:\.0{1,4})?)$/ ) {
+                        $self->{tx}->{sample_rate} = 0 + $1;
+                        last;
+                    }
+                }
+                last;
+            }
+        }
     }
 }
 
@@ -93,6 +123,7 @@ sub parse_trace_header {
 sub start_tx {
     my ( $self, $name, $type ) = @_;
 
+    my $sample_rate = $self->{transaction_sample_rate};
     $self->{tx} = {
         id         => make_id(16),
         parent_id  => undef,
@@ -102,6 +133,8 @@ sub start_tx {
         timestamp  => int( time * 1000000 ),
         span_count => { started => 0, dropped => 0 },
         context    => {},
+        sampled    => rand() < $sample_rate ? JSON::true : JSON::false,
+        sample_rate => $sample_rate,
     };
 }
 
@@ -116,7 +149,12 @@ sub end_tx {
     $self->{tx}->{duration} =
       ( int( time * 1000000 ) - $self->{tx}->{timestamp} ) / 1000;
 
-    my $json = encode_json { transaction => $self->{tx} };
+    my %transaction = %{ $self->{tx} };
+    if ( !$transaction{sampled} ) {
+        delete $transaction{context};
+        $transaction{sample_rate} = 0;
+    }
+    my $json = encode_json { transaction => \%transaction };
 
     $self->{events} .= "\n" . $json;
     return $json;
@@ -139,12 +177,16 @@ sub start_span {
         name      => substr( $name, 0, 1024 ),
         type      => substr( $type, 0, 1024 ),
         timestamp => int( time * 1000000 ),
-        track     => $self->{tx}->{span_count}->{started} < 100,
+        track     => $self->{tx}->{sampled} && $self->{tx}->{span_count}->{started} < 100,
 
     };
 
-    $self->{tx}->{span_count}->{started}++;
-    $self->{tx}->{span_count}->{dropped} += $span->{track} ? 0 : 1;
+    if ( $self->{tx}->{sampled} ) {
+        $self->{tx}->{span_count}->{started}++;
+        $self->{tx}->{span_count}->{dropped} += $span->{track} ? 0 : 1;
+        $span->{sample_rate} = $self->{tx}->{sample_rate}
+          if exists $self->{tx}->{sample_rate};
+    }
 
     unshift( @{ $self->{spans} }, $span );
 
@@ -186,7 +228,7 @@ sub make_error {
     if ( $self->{tx} ) {
         $trace_id  = $self->{tx}->{trace_id};
         $parent_id = (
-            @{ $self->{spans} }
+            @{ $self->{spans} } && $self->{tx}->{sampled}
             ? $self->{spans}[0]->{id}
             : $self->{tx}->{id}
         );
