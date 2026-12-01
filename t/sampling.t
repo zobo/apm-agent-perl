@@ -27,8 +27,10 @@ is( Apm->new({ transaction_sample_rate => 0 })->{transaction_sample_rate}, 0, 'c
 }
 delete $ENV{ELASTIC_APM_TRANSACTION_SAMPLE_RATE};
 is( Apm->new({ transaction_sample_rate => 0.00001 })->{transaction_sample_rate}, 0.0001, 'positive rate has minimum precision' );
+is( Apm->new({ transaction_sample_rate => '1e-400' })->{transaction_sample_rate}, 0.0001, 'tiny positive rate has minimum precision' );
 is( Apm->new({ transaction_sample_rate => 0.55555 })->{transaction_sample_rate}, 0.5556, 'rate rounded half up' );
 is( Apm->new({ transaction_sample_rate => 0.55554 })->{transaction_sample_rate}, 0.5555, 'rate rounded down' );
+is( Apm->new({ transaction_sample_rate => '0.00015' })->{transaction_sample_rate}, 0.0002, 'decimal halfway rate rounds up exactly' );
 
 my $agent = Apm->new({ transaction_sample_rate => 0 });
 $agent->start_tx( 'request', 'request' );
@@ -68,6 +70,11 @@ $agent->start_span('remote span');
 is( decode_json( $agent->end_span )->{span}->{sample_rate}, 0.25, 'incoming rate attached to span' );
 is( transaction($agent)->{sample_rate}, 0.25, 'incoming rate attached to transaction' );
 
+$agent = Apm->new({ transaction_sample_rate => 0 });
+$agent->start_tx( 'remote', 'request' );
+$agent->parse_trace_header( $trace . '01', 'es=k:hello world;s:0.5' );
+is( transaction($agent)->{sample_rate}, 0.5, 'spaces in other tracestate attributes preserve rate' );
+
 $agent = Apm->new({ transaction_sample_rate => 1 });
 $agent->start_tx( 'remote', 'request' );
 $agent->parse_trace_header( $trace . '00', 'es=s:0.5' );
@@ -76,6 +83,13 @@ $tx = transaction($agent);
 ok( !$tx->{sampled}, 'incoming unsampled flag overrides local rate' );
 is( $tx->{sample_rate}, 0, 'incoming unsampled transaction uses zero rate' );
 is( scalar( split /\n/, $agent->{events} ), 2, 'incoming unsampled span suppressed' );
+
+$agent = Apm->new({ transaction_sample_rate => 1 });
+$agent->start_tx( 'remote', 'request' );
+$agent->start_span('active span');
+$agent->parse_trace_header( $trace . '00' );
+$agent->end_span;
+is( $agent->{events}, '', 'late unsampled decision suppresses an active span' );
 
 for my $state ( undef, '', 'es=s:2', 'es=s:0.12345', 'other=s:0.2' ) {
     $agent = Apm->new({ transaction_sample_rate => 1 });

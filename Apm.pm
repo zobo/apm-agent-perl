@@ -12,6 +12,7 @@ use JSON;
 use Time::HiRes qw(time);
 use Data::Dumper;
 use LWP::UserAgent;
+use Math::BigFloat;
 
 sub new {
     my ( $class, $args ) = @_;
@@ -20,8 +21,9 @@ sub new {
     for my $value ( $args->{transaction_sample_rate}, $ENV{ELASTIC_APM_TRANSACTION_SAMPLE_RATE} ) {
         next unless defined $value;
         if ( !ref($value) && $value =~ /^\s*(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?\s*$/ && $value >= 0 && $value <= 1 ) {
-            $sample_rate = int( $value * 10000 + 0.5 ) / 10000;
-            $sample_rate = 0.0001 if $value > 0 && !$sample_rate;
+            $sample_rate = Math::BigFloat->new($value)->bmul(10000)->badd('0.5')->bfloor->bdiv(10000)->numify;
+            my ($mantissa) = split /[eE]/, $value;
+            $sample_rate = 0.0001 if $mantissa =~ /[1-9]/ && !$sample_rate;
             last;
         }
         warn "Invalid transaction sample rate; ignoring value\n";
@@ -103,7 +105,7 @@ sub parse_trace_header {
         delete $self->{tx}->{sample_rate};
         if ( defined $tracestate ) {
             for my $entry ( split /,/, $tracestate ) {
-                next unless $entry =~ /^\s*es=([^\s,=]+)\s*$/;
+                next unless $entry =~ /^\s*es=([\x20-\x3c\x3e-\x7e]+?)\s*$/;
                 my $value = $1;
                 last if length($value) > 256;
                 for my $attribute ( split /;/, $value ) {
@@ -202,7 +204,7 @@ sub end_span {
         $span->{duration} =
           ( int( time * 1000000 ) - $span->{timestamp} ) / 1000;
 
-        if ( $span->{track} ) {
+        if ( $span->{track} && $self->{tx}->{sampled} ) {
             delete $span->{track};
 
             my $json = encode_json { span => $span };
